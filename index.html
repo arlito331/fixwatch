@@ -347,7 +347,7 @@ a{color:inherit;}
   </div>
 </div>
 
-<div class="footer">LOGPOTHOLE · POWERFIX · GOVERNMENT STAFF USE ONLY</div>
+<div class="footer">LOGPOTHOLE · POWERFIX · GOVERNMENT STAFF USE ONLY · <span id="buildStamp"></span></div>
 
 <div id="showOverlay">
   <button id="showClose" onclick="stopShow()">✕</button>
@@ -626,6 +626,8 @@ async function saveAccessCode(){
   loadFixes();
 }
 function updateGearDot(){
+  const stamp = document.getElementById('buildStamp');
+  if (stamp) stamp.textContent = APP_BUILD;
   const has = hasDataKey();
   // Green only when this device can actually do what the account allows:
   // signed in AND (read-only account or access code present).
@@ -2021,6 +2023,13 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'Escape') stopShow();
 });
 
+// Bumped by hand whenever this file changes in a way worth telling apart.
+// It prints in the footer, so "which version is this phone actually running"
+// is a question anybody can answer in two seconds instead of guessing from
+// behaviour. The web app and the iOS bundle carry the same stamp only when
+// they have genuinely been synced.
+const APP_BUILD = 'build 2026-09-17e';
+
 // ---------- video export (client-side MP4/WebM) ----------
 async function exportVideo(fixId, btn){
   const fix = fixes.find(f => f.id === fixId);
@@ -2317,6 +2326,13 @@ async function exportVideo(fixId, btn){
     // spend more than a third of a segment fading into it.
     const fadeFor = (ms) => Math.min(400, Math.max(120, Math.floor(ms / 3)));
     const totalMs = segments.reduce((s, x) => s + x.ms, 0);
+    // What the teaser decided, in plain numbers, left on screen after the
+    // export. Describing a bad teaser is guesswork; this says which clips
+    // could play, how many days were used and how long each frame is held.
+    const planNote = `${nVideos}/${vidIdx.length} clips playable`
+      + (nVideos ? ` @ ${(CLIP_MS / 1000).toFixed(1)}s` : '')
+      + ` · ${keepPhoto.size} photos from ${daysKept.length}/${dayList.length} days @ ${FRAME_MS}ms`
+      + ` · ${(totalMs / 1000).toFixed(1)}s · ${APP_BUILD}`;
     // Segment boundaries are absolute offsets from the start. Restarting the
     // clock at each segment let every one overrun by up to a tick, and 25 of
     // those pushed a 29.6s teaser past the 30s rule. If a tick arrives late the
@@ -2361,6 +2377,8 @@ async function exportVideo(fixId, btn){
     const resetBtn = (label) => {
       btn.textContent = label;
       setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2500);
+      const m = document.getElementById(`upMsg-${fixId}`);
+      if (m){ m.className = 'row-msg'; m.textContent = planNote; }
     };
 
     // Inside the Capacitor iOS app both a plain <a download> and the browser's
