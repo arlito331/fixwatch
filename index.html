@@ -438,6 +438,10 @@ async function encryptJSONToB64(obj, replacer){
 async function encryptB64Image(b64){ return b64FromBytes(await aesEncrypt(bytesFromB64(b64))); }
 // Try the typed password against every wrapped copy of the master key.
 // Success returns {user, role, country, k}; who has an account stays secret.
+// The key derived from the password is kept in memory (never stored) for the
+// rest of the session, so an access code pasted right after signing in can be
+// sealed into this account's entry — see rememberCodeInAccount.
+let _session = null; // {kek, salt, iter}
 async function unlockWithPassword(pass){
   let cfg;
   try { cfg = await (await fetch(`${RAW_BASE}${KEYS_PATH}?t=${Date.now()}`)).json(); }
@@ -445,14 +449,50 @@ async function unlockWithPassword(pass){
   const km = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
   const kek = await crypto.subtle.deriveKey(
     {name:'PBKDF2', hash:'SHA-256', salt: bytesFromB64(cfg.kdf.salt), iterations: cfg.kdf.iter},
-    km, {name:'AES-GCM', length:256}, false, ['decrypt']);
+    km, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
   for (const e of cfg.entries){
     try {
       const pt = await crypto.subtle.decrypt({name:'AES-GCM', iv: bytesFromB64(e.iv)}, kek, bytesFromB64(e.ct));
+      _session = {kek, salt: cfg.kdf.salt, iter: cfg.kdf.iter};
       return JSON.parse(new TextDecoder().decode(pt));
     } catch (_){ /* not this entry — keep trying */ }
   }
   return null;
+}
+// Phones lose localStorage all the time (WhatsApp's built-in browser, private
+// tabs, iOS clearing site data), and every time that happened the person had
+// to sign in AND paste the access code again. Seal the code into the person's
+// own entry in data/keys.json, encrypted under their password exactly like the
+// data key already is, so the password alone brings it back on any device.
+// Best-effort: a failure here never blocks saving the code on this device.
+async function rememberCodeInAccount(code){
+  if (!_session) return false;
+  try {
+    const g = await ghFetch(`${API_BASE}${KEYS_PATH}?ref=main`, {headers: {'Accept': 'application/vnd.github.raw+json'}});
+    if (!g.ok) return false;
+    const cfg = await g.json();
+    // Only touch the file if it is still keyed the way we unlocked it.
+    if (!cfg.kdf || cfg.kdf.salt !== _session.salt || cfg.kdf.iter !== _session.iter) return false;
+    const meta = await ghFetch(`${API_BASE}${KEYS_PATH}?ref=main`);
+    if (!meta.ok) return false;
+    const sha = (await meta.json()).sha;
+    for (const e of cfg.entries){
+      let acct;
+      try {
+        const pt = await crypto.subtle.decrypt({name:'AES-GCM', iv: bytesFromB64(e.iv)}, _session.kek, bytesFromB64(e.ct));
+        acct = JSON.parse(new TextDecoder().decode(pt));
+      } catch (_){ continue; }
+      if (acct.gh === code) return true;   // already remembered
+      acct.gh = code;
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({name:'AES-GCM', iv}, _session.kek, new TextEncoder().encode(JSON.stringify(acct)));
+      e.iv = b64FromBytes(iv); e.ct = b64FromBytes(ct);
+      const body = btoa(unescape(encodeURIComponent(JSON.stringify(cfg, null, 1))));
+      await ghPutFile(KEYS_PATH, body, 'remember access code for an account', sha);
+      return true;
+    }
+  } catch (e){ /* keep the code on this device only */ }
+  return false;
 }
 // Media (photos and video clips) decrypt on demand into object URLs, once each
 // per session. Videos are stored the same way as photos — one AES-GCM blob at
@@ -473,8 +513,9 @@ function mediaURL(path){
       // so it 404s there and came up blank. Ask the API, which is always
       // current, before giving up.
       if (!bytes && getGhToken()){
-        const r = await ghFetch(`${API_BASE}${path}.enc?ref=main`).catch(() => null);
-        if (r && r.ok) bytes = bytesFromB64((await r.json()).content.replace(/\n/g,''));
+        // Ask for the raw bytes: the JSON form leaves content empty for files over 1 MB.
+        const r = await ghFetch(`${API_BASE}${path}.enc?ref=main`, {headers: {'Accept': 'application/vnd.github.raw+json'}}).catch(() => null);
+        if (r && r.ok) bytes = new Uint8Array(await r.arrayBuffer());
       }
       if (!bytes) throw new Error('media fetch failed');
       const pt = await aesDecrypt(bytes);
@@ -486,10 +527,41 @@ function mediaURL(path){
 // A carousel/timeline item shows its poster (video) or the image itself (photo).
 function thumbPath(p){ return p.type === 'video' ? (p.poster || p.path) : p.path; }
 function photoURL(p){ return mediaURL(thumbPath(p)); }
+// Every photo in the list used to be downloaded and decrypted the moment the
+// list rendered — hundreds of files at once, which made the app crawl and
+// starved uploads of bandwidth. Now a photo loads only when it scrolls near
+// the screen, and at most a few download at the same time.
+const _MEDIA_PARALLEL = 4;
+let _mediaActive = 0;
+const _mediaQueue = [];
+function _pumpMedia(){
+  while (_mediaActive < _MEDIA_PARALLEL && _mediaQueue.length){
+    const img = _mediaQueue.shift();
+    if (!img.isConnected) continue;          // list re-rendered, skip stale node
+    _mediaActive++;
+    photoURL({path: img.dataset.lazypath})
+      .then(u => { img.src = u; }).catch(() => {})
+      .finally(() => { _mediaActive--; _pumpMedia(); });
+  }
+}
+const _imgObserver = ('IntersectionObserver' in window)
+  ? new IntersectionObserver(entries => {
+      entries.forEach(en => {
+        if (!en.isIntersecting) return;
+        _imgObserver.unobserve(en.target);
+        _mediaQueue.push(en.target);
+      });
+      _pumpMedia();
+    }, {rootMargin: '300px'})
+  : null;
 function hydrateEncImages(root){
   (root || document).querySelectorAll('img[data-encpath]').forEach(img => {
     const path = img.dataset.encpath; delete img.dataset.encpath;
-    photoURL({path}).then(u => { img.src = u; }).catch(() => {});
+    // Already decrypted this session: show it straight away.
+    if (_photoURLs.has(path)){ photoURL({path}).then(u => { img.src = u; }).catch(() => {}); return; }
+    img.dataset.lazypath = path;
+    if (_imgObserver) _imgObserver.observe(img);
+    else { _mediaQueue.push(img); _pumpMedia(); }
   });
 }
 function isField(){ return localStorage.getItem('fw_role') === 'field'; }
@@ -562,7 +634,7 @@ function openLogin(opts){
 }
 function closeLogin(){ document.getElementById('loginBack').classList.remove('open'); }
 function signOut(){
-  localStorage.removeItem('fw_dk'); _dataKey = null;
+  localStorage.removeItem('fw_dk'); _dataKey = null; _session = null;
   localStorage.removeItem('fw_gh_token');
   localStorage.removeItem('fw_role');
   localStorage.removeItem('fw_country');
@@ -588,6 +660,10 @@ async function doLogin(){
   if (acct.country) localStorage.setItem('fw_country', acct.country);
   else localStorage.removeItem('fw_country');
   if (acct.role === 'tryout') localStorage.removeItem('fw_gh_token');
+  // The account remembers its access code (see rememberCodeInAccount): restore
+  // it so the person is not asked for it again. A code already on this device
+  // is kept — it may be newer than the remembered one.
+  else if (acct.gh && looksLikeCode(acct.gh) && !getGhToken()) setGhToken(acct.gh);
 
   updateGearDot();
   loadFixes();
@@ -616,9 +692,22 @@ async function saveAccessCode(){
   setGhToken(code);
   let res = null;
   try { res = await ghFetch(`${API_BASE}${DATA_PATH}?ref=main`); } catch (e){ /* offline — keep it and let the upload retry */ }
-  if (res && (res.status === 401 || res.status === 403)){
+  // 401 = bad code. A 403 is usually GitHub saying "slow down" (rate limit),
+  // which used to wipe a perfectly good code; only treat it as a rejection
+  // when it is not a rate limit.
+  let rejected = res && res.status === 401;
+  if (res && res.status === 403){
+    const body = await res.clone().json().catch(() => ({}));
+    const limited = res.headers.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(body.message || '');
+    rejected = !limited;
+  }
+  if (rejected){
     localStorage.removeItem('fw_gh_token');
     return fail('GitHub rejected that code — it expired or was revoked. Ask Ariel for the current one.');
+  }
+  if (res && res.ok){
+    msg.textContent = 'Saving the code to your account…';
+    await rememberCodeInAccount(code);
   }
   el.value = '';
   closeLogin();
