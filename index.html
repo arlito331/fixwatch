@@ -316,7 +316,7 @@ a{color:inherit;}
     <div class="field">
       <label>Photos of the pothole (required — 1 to 3)</label>
       <input id="fPhotos" type="file" accept="image/*,video/*" multiple onchange="photoCountHint()"/>
-      <div class="field-hint" id="fPhotosHint">At least 1 photo or video is required to report a pothole, up to a maximum of 3. Videos (up to 25 MB each) are kept and play right in the timeline. These are the "before" shots — the report shows as a red dot until it's marked fixed.</div>
+      <div class="field-hint" id="fPhotosHint">At least 1 photo or video is required to report a pothole, up to a maximum of 3. Videos are kept and play right in the timeline. These are the "before" shots — the report shows as a red dot until it's marked fixed.</div>
     </div>
     <div class="field-row">
       <div class="field">
@@ -533,6 +533,126 @@ function mediaURL(path){
 // A carousel/timeline item shows its poster (video) or the image itself (photo).
 function thumbPath(p){ return p.type === 'video' ? (p.poster || p.path) : p.path; }
 function photoURL(p){ return mediaURL(thumbPath(p)); }
+
+// ---------- big videos in Cloudflare R2 ----------
+// GitHub can't hold big files, so when MEDIA_BASE is set, video clips go to
+// the FixWatch media service (media-worker/ in the website repo) instead.
+// The clip is encrypted on the phone in 8 MB pieces — each piece is its own
+// AES-GCM message, IV = an 8-byte random prefix + the piece number — and each
+// piece is one part of an R2 multipart upload, retried on its own if the
+// connection drops, so a long upload over 4G doesn't start over. Records:
+// {type:'video', store:'r2', path:'v/<fix>/<file>', poster, size, cs, ivp}.
+// Posters stay small JPEGs in GitHub like photos.
+const MEDIA_BASE = '';   // e.g. 'https://fixwatch-media.<account>.workers.dev' — empty = videos stay in GitHub (25 MB cap)
+const R2_CHUNK = 8 * 1024 * 1024;
+const R2_MAX_VIDEO_MB = 4096;
+function r2Enabled(){ return !!MEDIA_BASE; }
+function _r2Iv(prefix, n){
+  const iv = new Uint8Array(12);
+  iv.set(prefix, 0);
+  new DataView(iv.buffer).setUint32(8, n);
+  return iv;
+}
+async function _r2Call(method, route, params, body){
+  const qs = new URLSearchParams(params).toString();
+  let res;
+  for (let attempt = 1; ; attempt++){
+    res = await fetch(`${MEDIA_BASE}${route}?${qs}`, {method, body,
+      headers: {'Authorization': `Bearer ${getGhToken()}`, ...(typeof body === 'string' ? {'Content-Type': 'application/json'} : {})}}).catch(() => null);
+    if (res && res.ok) return res.json();
+    if (res && res.status === 401) throw new Error('The video service did not accept this access code.');
+    if (res && res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429)
+      throw new Error((await res.json().catch(() => ({}))).error || `Video upload failed (${res.status}).`);
+    if (attempt >= 8) throw new Error('Video upload kept failing — check the connection and try again.');
+    await new Promise(r => setTimeout(r, Math.min(30000, 1000 * 2 ** (attempt - 1))));   // 1s, 2s, 4s … 30s
+  }
+}
+// Read bytes [start, end) of a picked video. A browser File slices directly;
+// a native-picked clip is read from disk by range, so a 1 GB video never has
+// to sit in memory (or cross the native bridge as base64) all at once.
+async function readVideoRange(src, start, end){
+  if (!src.nativeUrl) return new Uint8Array(await src.slice(start, end).arrayBuffer());
+  if (src._blob) return new Uint8Array(await src._blob.slice(start, end).arrayBuffer());
+  const r = await fetch(src.nativeUrl, {headers: {Range: `bytes=${start}-${end - 1}`}});
+  if (r.status === 206) return new Uint8Array(await r.arrayBuffer());
+  if (!r.ok) throw new Error('could not read the video from the phone');
+  src._blob = await r.blob();   // no range support: read it once, then slice
+  return new Uint8Array(await src._blob.slice(start, end).arrayBuffer());
+}
+async function uploadVideoR2(key, src, progressCb){
+  const k = await dataKey();
+  if (!k) throw new Error('locked');
+  const size = src.size, nParts = Math.max(1, Math.ceil(size / R2_CHUNK));
+  const ivp = crypto.getRandomValues(new Uint8Array(8));
+  const {uploadId} = await _r2Call('POST', '/mpu/create', {key});
+  const parts = [];
+  const mb = n => (n / 1048576).toFixed(0);
+  try {
+    for (let i = 0; i < nParts; i++){
+      progressCb && progressCb(Math.round(100 * i / nParts), `${mb(i * R2_CHUNK)} of ${mb(size)} MB`);
+      const plain = await readVideoRange(src, i * R2_CHUNK, Math.min(size, (i + 1) * R2_CHUNK));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv: _r2Iv(ivp, i)}, k, plain));
+      const part = await _r2Call('PUT', '/mpu/part', {key, uploadId, part: i + 1}, ct);
+      parts.push({partNumber: part.partNumber, etag: part.etag});
+    }
+    await _r2Call('POST', '/mpu/complete', {key, uploadId}, JSON.stringify({parts}));
+  } catch (e){
+    _r2Call('DELETE', '/mpu/abort', {key, uploadId}).catch(() => {});
+    throw e;
+  }
+  progressCb && progressCb(100, `${mb(size)} MB`);
+  return {store: 'r2', size, cs: R2_CHUNK, ivp: b64FromBytes(ivp)};
+}
+// Download and decrypt an R2 clip piece by piece as it streams in.
+const _r2URLs = new Map();
+function r2VideoURL(p, progressCb){
+  if (!_r2URLs.has(p.path)){
+    _r2URLs.set(p.path, (async () => {
+      const k = await dataKey();
+      if (!k) throw new Error('locked');
+      const res = await fetch(`${MEDIA_BASE}/m/${p.path}`);
+      if (!res.ok || !res.body) throw new Error('video fetch failed');
+      const cs = (p.cs || R2_CHUNK) + 16, ivp = bytesFromB64(p.ivp);
+      const total = p.size ? p.size + 16 * Math.ceil(p.size / (p.cs || R2_CHUNK)) : 0;
+      const reader = res.body.getReader();
+      const out = [];
+      let pend = [], pendLen = 0, n = 0, got = 0;
+      // Join exactly `len` bytes off the front of the pending pieces.
+      const take = len => {
+        const chunk = new Uint8Array(len);
+        let off = 0;
+        while (off < len){
+          const head = pend[0], need = len - off;
+          if (head.length <= need){ chunk.set(head, off); off += head.length; pend.shift(); }
+          else { chunk.set(head.subarray(0, need), off); pend[0] = head.subarray(need); off += need; }
+        }
+        pendLen -= len;
+        return chunk;
+      };
+      const decryptNext = async len =>
+        out.push(new Uint8Array(await crypto.subtle.decrypt({name: 'AES-GCM', iv: _r2Iv(ivp, n++)}, k, take(len))));
+      for (;;){
+        const {done, value} = await reader.read();
+        if (done) break;
+        got += value.length;
+        pend.push(value); pendLen += value.length;
+        while (pendLen >= cs) await decryptNext(cs);
+        if (total && progressCb) progressCb(Math.min(99, Math.round(100 * got / total)));
+      }
+      if (pendLen) await decryptNext(pendLen);
+      return URL.createObjectURL(new Blob(out, {type: mimeForPath(p.path)}));
+    })().catch(err => { _r2URLs.delete(p.path); throw err; }));
+  }
+  return _r2URLs.get(p.path);
+}
+// The playable clip for any video record, wherever it is stored.
+function videoURL(p, progressCb){ return p.store === 'r2' ? r2VideoURL(p, progressCb) : mediaURL(p.path); }
+async function deleteMedia(p, msg){
+  if (p.store === 'r2'){
+    const res = await fetch(`${MEDIA_BASE}/m/${p.path}`, {method: 'DELETE', headers: {'Authorization': `Bearer ${getGhToken()}`}});
+    if (!res.ok && res.status !== 404) throw new Error('Could not delete the video from storage.');
+  } else if (p.path) await ghDeleteFile(p.path + '.enc', msg);
+}
 // Every photo in the list used to be downloaded and decrypted the moment the
 // list rendered — hundreds of files at once, which made the app crawl and
 // starved uploads of bandwidth. Now a photo loads only when it scrolls near
@@ -1190,8 +1310,16 @@ async function uploadPhotoItems(fix, items, progressCb){
       // Stamped poster still (shown as the thumbnail and as the teaser frame).
       const posterPath = `${base}_poster.jpg`;
       await ghPutFile(posterPath + '.enc', await encryptB64Image(await compressImage(it.poster, stamp)), `poster: ${fix.id}`);
-      // The clip itself, stored as-is and AES-encrypted like a photo.
       const ext = ((it.file.name || '').match(/\.(mp4|mov|m4v|webm|3gp)$/i) || [, 'mp4'])[1].toLowerCase();
+      if (r2Enabled()){
+        // Big-video storage: encrypted in pieces, uploaded piece by piece.
+        const key = `v/${fix.id}/${base.split('/').pop()}.${ext}`;
+        const meta = await uploadVideoR2(key, it.file, (pct, txt) =>
+          progressCb && progressCb(`Uploading video ${i+1}/${items.length}… ${pct}% (${txt})`));
+        added.push({date, path: key, poster: posterPath, type: 'video', ...meta, ...(time ? {time} : {})});
+        continue;
+      }
+      // The clip itself, stored as-is and AES-encrypted like a photo.
       const vidBytes = new Uint8Array(await it.file.arrayBuffer());
       const vidPath = `${base}.${ext}`;
       await ghPutFile(vidPath + '.enc', b64FromBytes(await aesEncrypt(vidBytes)), `video: ${fix.id}`);
@@ -1314,13 +1442,13 @@ async function bestPhotoDate(file){ return (await bestPhotoDateTime(file)).date;
 // JPEG, keeping the video's file date so the stamp is right.
 function videoToImageFile(file){
   return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
+    const url = file.nativeUrl || URL.createObjectURL(file);
     const v = document.createElement('video');
     v.preload = 'auto'; v.muted = true; v.defaultMuted = true;
     v.playsInline = true; v.setAttribute('playsinline', ''); v.setAttribute('webkit-playsinline', '');
     let done = false;
     const timer = setTimeout(() => fail('video frame timed out'), 8000);
-    const cleanup = () => { clearTimeout(timer); try { v.pause(); } catch (e) {} try { URL.revokeObjectURL(url); } catch (e) {} };
+    const cleanup = () => { clearTimeout(timer); try { v.pause(); } catch (e) {} if (!file.nativeUrl) try { URL.revokeObjectURL(url); } catch (e) {} };
     const fail = m => { if (done) return; done = true; cleanup(); reject(new Error(m)); };
     const grab = () => {
       if (done) return;
@@ -1373,19 +1501,22 @@ async function asImageFile(file, progressCb){
 }
 
 // ---------- staged update items: photos and video clips ----------
-const MAX_VIDEO_MB = 25, MAX_VIDEO_BYTES = MAX_VIDEO_MB * 1024 * 1024;
+const MAX_VIDEO_MB = r2Enabled() ? R2_MAX_VIDEO_MB : 25, MAX_VIDEO_BYTES = MAX_VIDEO_MB * 1024 * 1024;
+const VIDEO_LIMIT_TXT = MAX_VIDEO_MB >= 1024 ? `${MAX_VIDEO_MB / 1024} GB` : `${MAX_VIDEO_MB} MB`;
 // Turn a picked file into a staged upload item. A video keeps the real clip
 // plus an auto-grabbed poster still; a photo passes through (a frame is
 // extracted only if someone hands us a video where a photo is expected).
 async function stageItem(file, forcedDate){
   if (isVideo(file)){
-    if (file.size > MAX_VIDEO_BYTES) throw new Error(`Video is ${(file.size/1048576).toFixed(0)} MB — over the ${MAX_VIDEO_MB} MB limit.`);
+    if (file.size > MAX_VIDEO_BYTES) throw new Error(`Video is ${(file.size/1048576).toFixed(0)} MB — over the ${VIDEO_LIMIT_TXT} limit.`);
     // Grab a poster frame; if the phone won't give us one, fall back to a
     // placeholder so the clip still uploads rather than silently blocking.
     let poster;
     try { poster = await videoToImageFile(file); }
     catch (e){ poster = await makePlaceholderPoster(); }
-    const {date, time} = await bestPhotoDateTime(file);
+    // A clip picked natively is read from disk by range, never loaded whole:
+    // its date comes from the file's own timestamp instead of EXIF.
+    const {date, time} = file.nativeUrl ? await bestPhotoDateTime({lastModified: file.lastModified}) : await bestPhotoDateTime(file);
     return {file, poster, date: forcedDate || date, time, kind: 'video'};
   }
   const f = await asImageFile(file);
@@ -1403,6 +1534,16 @@ async function pickNativeVideos(limit){
   const C = window.Capacitor;
   const FilePicker = (C.Plugins && C.Plugins.FilePicker) || (C.registerPlugin && C.registerPlugin('FilePicker'));
   if (!FilePicker) throw new Error('native picker unavailable');
+  // With big-video storage on, the clip stays on disk and is read by range
+  // while uploading — sending a long video through as base64 would crash.
+  if (r2Enabled()){
+    const res = await FilePicker.pickVideos({ readData: false, limit: limit || 1 });
+    return (res.files || []).map(f => {
+      if (!f.path) throw new Error('could not read the picked video');
+      return {nativeUrl: C.convertFileSrc(f.path), name: f.name || `video_${Date.now()}.mp4`, size: f.size || 0,
+        type: f.mimeType || 'video/mp4', lastModified: f.modifiedAt || Date.now()};
+    });
+  }
   const res = await FilePicker.pickVideos({ readData: true, limit: limit || 1 });
   return (res.files || []).map(f => {
     if (!f.data) throw new Error('could not read the picked video');
@@ -1425,7 +1566,7 @@ async function addNativeVideo(fixId){
   if (!files.length) return;
   const ok = files.filter(f => f.size <= MAX_VIDEO_BYTES);
   const over = files.length - ok.length;
-  if (over){ msgEl.className='row-msg err'; msgEl.textContent = `${over} video(s) over ${MAX_VIDEO_MB} MB — skipped.`; }
+  if (over){ msgEl.className='row-msg err'; msgEl.textContent = `${over} video(s) over ${VIDEO_LIMIT_TXT} — skipped.`; }
   if (!ok.length) return;
   try {
     msgEl.className='row-msg';
@@ -1588,7 +1729,7 @@ async function deletePhoto(fixId, path){
   const msgEl = document.getElementById(`upMsg-${fixId}`);
   msgEl.className = 'row-msg'; msgEl.textContent = `Deleting ${kind}…`;
   try {
-    if (p.path) await ghDeleteFile(p.path + '.enc', `delete ${kind}: ${fix.id}`);
+    await deleteMedia(p, `delete ${kind}: ${fix.id}`);
     if (p.poster) await ghDeleteFile(p.poster + '.enc', `delete poster: ${fix.id}`).catch(() => {});
     fix.photos = fix.photos.filter(x => x !== p);
     touch(fix);
@@ -1611,7 +1752,7 @@ async function deleteFix(fixId){
   msgEl.className = 'row-msg'; msgEl.textContent = 'Deleting…';
   try {
     for (const p of (fix.photos || [])){
-      if (p.path) await ghDeleteFile(p.path + '.enc', `delete photo: ${fix.id}`);
+      await deleteMedia(p, `delete photo: ${fix.id}`);
       if (p.poster) await ghDeleteFile(p.poster + '.enc', `delete poster: ${fix.id}`).catch(() => {});
     }
     const before = fixes;
@@ -1779,7 +1920,7 @@ function photoCountHint(){
   const hint = document.getElementById('fPhotosHint');
   if (!n){
     hint.style.color = '';
-    hint.textContent = 'At least 1 photo or video is required to report a pothole, up to a maximum of 3. Videos (up to 25 MB each) are kept and play in the timeline.';
+    hint.textContent = `At least 1 photo or video is required to report a pothole, up to a maximum of 3. Videos (up to ${VIDEO_LIMIT_TXT} each) are kept and play in the timeline.`;
   } else if (n > 3){
     hint.style.color = 'var(--red)';
     hint.textContent = `${n} files selected — the maximum is 3. Remove some before reporting.`;
@@ -1788,7 +1929,7 @@ function photoCountHint(){
     const over = [...document.getElementById('fPhotos').files].filter(f => isVideo(f) && f.size > MAX_VIDEO_BYTES).length;
     hint.style.color = over ? 'var(--red)' : 'var(--accent)';
     hint.textContent = over
-      ? `${over} video(s) over the ${MAX_VIDEO_MB} MB limit — remove or replace them.`
+      ? `${over} video(s) over the ${VIDEO_LIMIT_TXT} limit — remove or replace them.`
       : `${n}/3 selected ✓${vids ? ` — ${vids} video(s) included` : ''}`;
   }
 }
@@ -2391,13 +2532,22 @@ function showFrame(posterOnly){
   if (asVideo){
     img.style.display = 'none'; vid.style.display = '';
     vid.muted = true; vid.defaultMuted = true;   // videos are silent in-app (audio stays in the file but is never played or shared)
-    mediaURL(f.p.path).then(u => { vid.src = u; vid.play().catch(() => {}); }).catch(() => {});
+    const sub = document.getElementById('showSub');
+    try { vid.pause(); vid.removeAttribute('src'); vid.load(); } catch (e) {}   // don't keep playing the previous clip
+    vid.removeAttribute('poster');
+    photoURL(f.p).then(u => { if (lbFrames[lbIdx] === f) vid.poster = u; }).catch(() => {});   // still while a long clip loads
+    videoURL(f.p, pct => { if (lbFrames[lbIdx] === f) sub.textContent = `Loading video… ${pct}%`; })
+      .then(u => { if (lbFrames[lbIdx] !== f) return; vid.src = u; vid.play().catch(() => {}); showSubLine(f); })
+      .catch(() => {});
   } else {
     try { vid.pause(); } catch (e) {}
     vid.style.display = 'none'; img.style.display = '';
     photoURL(f.p).then(u => { img.src = u; });   // poster for a video, the image itself for a photo
   }
   document.getElementById('showDay').textContent = f.dayLabel || `Day ${f.day}`;
+  showSubLine(f);
+}
+function showSubLine(f){
   document.getElementById('showSub').textContent = `${fixTag(lbFix)} · ${lbFix.label || 'Pothole'}${f.p.type === 'video' ? ' · 🎬' : ''} · ${f.date} · ${lbIdx + 1}/${lbFrames.length}`;
 }
 function openLightbox(fixId, idx){
@@ -2523,7 +2673,7 @@ async function exportVideo(fixId, btn){
     const vids = await Promise.all(frames.map(async f => {
       if (f.p.type !== 'video') return null;
       try {
-        const url = await mediaURL(f.p.path);
+        const url = await videoURL(f.p);
         const v = document.createElement('video');
         v.src = url; v.muted = true; v.defaultMuted = true; v.playsInline = true;
         v.setAttribute('playsinline', ''); v.setAttribute('webkit-playsinline', '');
