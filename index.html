@@ -625,23 +625,35 @@ function isTerritory(){ return localStorage.getItem('fw_role') === 'territory' &
 function myCountry(){ return localStorage.getItem('fw_country') || null; }
 
 function promptToken(){ openLogin(); }
+// An account that is allowed to save — anything but a read-only tryout login.
+function canSave(){ return hasDataKey() && !isTryout(); }
 function openLogin(opts){
-  // Opens in code mode when asked, or on its own when the account can write
-  // but this device has no code yet — the gear is the one control everybody
-  // already knows to tap.
-  const codeMode = (opts && opts.code === true) || needsCode();
+  // The access-code box is offered whenever this account is allowed to save,
+  // not only when the device has no code yet. Keying it off needsCode() hid
+  // the box at exactly the moment a new code had to go in: an expired or
+  // read-only code is still a code, so the gear dot stayed green, the card
+  // offered user and password only, and there was no way to paste the new
+  // code short of signing out first. (Dec 8, 2026.)
+  const codeMode = (opts && opts.code === true) || needsCode() || canSave();
   const back = document.getElementById('loginBack');
   document.getElementById('lgMsg').textContent = '';
   document.getElementById('lgPass').value = '';
   document.getElementById('lgCode').value = '';
   document.getElementById('lgCodeWrap').style.display = codeMode ? '' : 'none';
   document.getElementById('lgCodeBtn').style.display = codeMode ? '' : 'none';
-  document.getElementById('lgSub').textContent = codeMode
-    ? 'You are signed in. Paste the access code to let this device save photos, videos and reports — ask Ariel for it.'
-    : 'Ask Ariel for your user and password. They stay saved in this browser — you only do this once.';
+  document.getElementById('lgSub').textContent =
+    !codeMode
+      ? 'Ask Ariel for your user and password. They stay saved in this browser — you only do this once.'
+      : needsCode()
+        ? 'You are signed in. Paste the access code to let this device save photos, videos and reports — ask Ariel for it.'
+        : 'This device can already save. If Ariel sent you a new access code, paste it below — it replaces the old one.';
   document.getElementById('lgOut').style.display = hasDataKey() ? 'inline-block' : 'none';
   back.classList.add('open');
-  setTimeout(() => document.getElementById(codeMode ? 'lgCode' : 'lgUser').focus(), 50);
+  // Open the keyboard only on a field that is actually missing something: an
+  // already-signed-in person tapping the gear should not get one at all.
+  const wantCode = (opts && opts.code === true) || needsCode();
+  const focusId = wantCode ? 'lgCode' : (hasDataKey() ? null : 'lgUser');
+  if (focusId) setTimeout(() => document.getElementById(focusId).focus(), 50);
 }
 function closeLogin(){ document.getElementById('loginBack').classList.remove('open'); }
 function signOut(){
@@ -807,6 +819,32 @@ function markTokenExpired(){
   }
 }
 const TOKEN_EXPIRED_MSG = 'Access code expired or invalid — tap the gear icon (top right) and paste the new code.';
+const CODE_NO_WRITE_MSG = 'This access code can open the map but cannot save — ask Ariel for a code with write permission (gear icon, top right).';
+
+// GitHub answers 403 for two unrelated things: "you are going too fast"
+// (temporary, retry) and "this code is not allowed to do that" (permanent).
+// Telling them apart is the difference between waiting out a throttle and
+// burning six backoff rounds on a code that will never save.
+async function is403RateLimit(res){
+  if (res.headers.get('x-ratelimit-remaining') === '0') return true;
+  if (res.headers.get('retry-after')) return true;
+  const body = await res.clone().json().catch(() => ({}));
+  return /rate limit|abuse|secondary/i.test(body.message || '');
+}
+
+// The code reads the repo but was never granted write permission — the map
+// loads, the gear dot is green, and only saving fails. Drop it so the box
+// comes back, and say which half is broken instead of quoting GitHub.
+function markCodeCannotSave(){
+  localStorage.removeItem('fw_gh_token');
+  document.getElementById('gearDot').className = 'gear-dot';
+  const text = 'That access code can open the map but is <b>not allowed to save</b> — '
+    + '<b onclick="promptAccessCode()">paste a new code</b>. Ask Ariel for one with write permission.';
+  const b = document.getElementById('setupBanner');
+  if (b){ b.style.display = 'block'; b.innerHTML = text; }
+  const cb = document.getElementById('codeBanner');
+  if (cb){ cb.style.display = 'block'; cb.innerHTML = text; }
+}
 
 // The list on screen is empty because the read failed, not because there is
 // nothing there. Saying so beats a silently blank homepage.
@@ -878,6 +916,14 @@ async function ghPutFile(path, b64, message, sha){
     if (res.status === 401){
       markTokenExpired();
       throw new Error(TOKEN_EXPIRED_MSG);
+    }
+    // A 403 that is not a throttle means GitHub took the code and refused the
+    // write: a code granted read but not write looks exactly like this, and
+    // retrying cannot help. This used to spend six backoff rounds and then
+    // report GitHub's own wording, which named neither the code nor the fix.
+    if (res.status === 403 && !(await is403RateLimit(res))){
+      markCodeCannotSave();
+      throw new Error(CODE_NO_WRITE_MSG);
     }
     // Branch moved under a rapid burst — grab the current sha and retry.
     if ((res.status === 409 || res.status === 422) && attempt < _MAX_PUT_TRIES){
