@@ -119,6 +119,12 @@ a{color:inherit;}
 .btn.danger{background:var(--red);color:#fff;}
 .edit-form{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px;margin-bottom:10px;}
 .car-day{font-size:11px;font-weight:800;color:var(--accent);}
+.car-day.ph-day0{color:#ff6b6b;} .car-day.ph-before{color:#ffb347;} .car-day.ph-during{color:#ffd84d;} .car-day.ph-after{color:#5fd38d;}
+.sim-badge{position:absolute;right:5px;bottom:5px;background:rgba(0,0,0,.7);color:#fff;font-size:10px;font-weight:700;padding:2px 6px;border-radius:9px;pointer-events:none;}
+.tl-bar{font-size:11px;color:var(--muted);margin:0 0 6px 2px;}
+.linkbtn{background:none;border:none;color:var(--accent);font-size:11px;font-weight:700;cursor:pointer;padding:0 2px;text-decoration:underline;}
+.ph-phase{background:#0a0a0a;border:1px solid var(--border);color:var(--muted);border-radius:5px;padding:3px 4px;font-size:10px;outline:none;width:110px;}
+.ph-phase.pinned{border-color:var(--accent);color:var(--text);}
 .car-item img{width:150px;height:104px;object-fit:cover;border-radius:8px;border:1px solid var(--border);cursor:pointer;transition:transform .12s;}
 .car-item img:hover{transform:scale(1.05);}
 .car-media{position:relative;display:inline-block;cursor:pointer;}
@@ -160,7 +166,7 @@ a{color:inherit;}
 /* Touch devices at any width/orientation: 16px inputs stop iOS from
    auto-zooming into a focused field (its threshold is 16px). */
 @media (pointer: coarse){
-  .field input,.field textarea,.filter-row select,.tl-actions input[type=date],.ph-date,.stage-row input[type=date]{font-size:16px;}
+  .field input,.field textarea,.filter-row select,.tl-actions input[type=date],.ph-date,.ph-phase,.stage-row input[type=date]{font-size:16px;}
 }
 
 /* iPhone / small screens */
@@ -180,7 +186,7 @@ a{color:inherit;}
   #pickMap{height:240px;}
   #listMap{height:280px;}
   /* 16px stops iOS Safari from auto-zooming into focused fields */
-  .field input,.field textarea,.filter-row select,.tl-actions input[type=date],.ph-date,.stage-row input[type=date]{font-size:16px;}
+  .field input,.field textarea,.filter-row select,.tl-actions input[type=date],.ph-date,.ph-phase,.stage-row input[type=date]{font-size:16px;}
   .btn{padding:12px 16px;font-size:12px;}
   .btn.small{padding:10px 12px;font-size:11px;}
   .search-bar .btn{padding:12px 12px;}
@@ -438,6 +444,10 @@ async function encryptJSONToB64(obj, replacer){
 async function encryptB64Image(b64){ return b64FromBytes(await aesEncrypt(bytesFromB64(b64))); }
 // Try the typed password against every wrapped copy of the master key.
 // Success returns {user, role, country, k}; who has an account stays secret.
+// The key derived from the password is kept in memory (never stored) for the
+// rest of the session, so an access code pasted right after signing in can be
+// sealed into this account's entry — see rememberCodeInAccount.
+let _session = null; // {kek, salt, iter}
 async function unlockWithPassword(pass){
   let cfg;
   try { cfg = await (await fetch(`${RAW_BASE}${KEYS_PATH}?t=${Date.now()}`)).json(); }
@@ -445,14 +455,50 @@ async function unlockWithPassword(pass){
   const km = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
   const kek = await crypto.subtle.deriveKey(
     {name:'PBKDF2', hash:'SHA-256', salt: bytesFromB64(cfg.kdf.salt), iterations: cfg.kdf.iter},
-    km, {name:'AES-GCM', length:256}, false, ['decrypt']);
+    km, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
   for (const e of cfg.entries){
     try {
       const pt = await crypto.subtle.decrypt({name:'AES-GCM', iv: bytesFromB64(e.iv)}, kek, bytesFromB64(e.ct));
+      _session = {kek, salt: cfg.kdf.salt, iter: cfg.kdf.iter};
       return JSON.parse(new TextDecoder().decode(pt));
     } catch (_){ /* not this entry — keep trying */ }
   }
   return null;
+}
+// Phones lose localStorage all the time (WhatsApp's built-in browser, private
+// tabs, iOS clearing site data), and every time that happened the person had
+// to sign in AND paste the access code again. Seal the code into the person's
+// own entry in data/keys.json, encrypted under their password exactly like the
+// data key already is, so the password alone brings it back on any device.
+// Best-effort: a failure here never blocks saving the code on this device.
+async function rememberCodeInAccount(code){
+  if (!_session) return false;
+  try {
+    const g = await ghFetch(`${API_BASE}${KEYS_PATH}?ref=main`, {headers: {'Accept': 'application/vnd.github.raw+json'}});
+    if (!g.ok) return false;
+    const cfg = await g.json();
+    // Only touch the file if it is still keyed the way we unlocked it.
+    if (!cfg.kdf || cfg.kdf.salt !== _session.salt || cfg.kdf.iter !== _session.iter) return false;
+    const meta = await ghFetch(`${API_BASE}${KEYS_PATH}?ref=main`);
+    if (!meta.ok) return false;
+    const sha = (await meta.json()).sha;
+    for (const e of cfg.entries){
+      let acct;
+      try {
+        const pt = await crypto.subtle.decrypt({name:'AES-GCM', iv: bytesFromB64(e.iv)}, _session.kek, bytesFromB64(e.ct));
+        acct = JSON.parse(new TextDecoder().decode(pt));
+      } catch (_){ continue; }
+      if (acct.gh === code) return true;   // already remembered
+      acct.gh = code;
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({name:'AES-GCM', iv}, _session.kek, new TextEncoder().encode(JSON.stringify(acct)));
+      e.iv = b64FromBytes(iv); e.ct = b64FromBytes(ct);
+      const body = btoa(unescape(encodeURIComponent(JSON.stringify(cfg, null, 1))));
+      await ghPutFile(KEYS_PATH, body, 'remember access code for an account', sha);
+      return true;
+    }
+  } catch (e){ /* keep the code on this device only */ }
+  return false;
 }
 // Media (photos and video clips) decrypt on demand into object URLs, once each
 // per session. Videos are stored the same way as photos — one AES-GCM blob at
@@ -473,8 +519,9 @@ function mediaURL(path){
       // so it 404s there and came up blank. Ask the API, which is always
       // current, before giving up.
       if (!bytes && getGhToken()){
-        const r = await ghFetch(`${API_BASE}${path}.enc?ref=main`).catch(() => null);
-        if (r && r.ok) bytes = bytesFromB64((await r.json()).content.replace(/\n/g,''));
+        // Ask for the raw bytes: the JSON form leaves content empty for files over 1 MB.
+        const r = await ghFetch(`${API_BASE}${path}.enc?ref=main`, {headers: {'Accept': 'application/vnd.github.raw+json'}}).catch(() => null);
+        if (r && r.ok) bytes = new Uint8Array(await r.arrayBuffer());
       }
       if (!bytes) throw new Error('media fetch failed');
       const pt = await aesDecrypt(bytes);
@@ -486,10 +533,46 @@ function mediaURL(path){
 // A carousel/timeline item shows its poster (video) or the image itself (photo).
 function thumbPath(p){ return p.type === 'video' ? (p.poster || p.path) : p.path; }
 function photoURL(p){ return mediaURL(thumbPath(p)); }
+// Every photo in the list used to be downloaded and decrypted the moment the
+// list rendered — hundreds of files at once, which made the app crawl and
+// starved uploads of bandwidth. Now a photo loads only when it scrolls near
+// the screen, and at most a few download at the same time.
+const _MEDIA_PARALLEL = 4;
+let _mediaActive = 0;
+const _mediaQueue = [];
+function _pumpMedia(){
+  while (_mediaActive < _MEDIA_PARALLEL && _mediaQueue.length){
+    const img = _mediaQueue.shift();
+    if (!img.isConnected) continue;          // list re-rendered, skip stale node
+    _mediaActive++;
+    photoURL({path: img.dataset.lazypath})
+      .then(u => { _setThumb(img, u); }).catch(() => {})
+      .finally(() => { _mediaActive--; _pumpMedia(); });
+  }
+}
+const _imgObserver = ('IntersectionObserver' in window)
+  ? new IntersectionObserver(entries => {
+      entries.forEach(en => {
+        if (!en.isIntersecting) return;
+        _imgObserver.unobserve(en.target);
+        _mediaQueue.push(en.target);
+      });
+      _pumpMedia();
+    }, {rootMargin: '300px'})
+  : null;
+// Timeline thumbnails also get fingerprinted once loaded (similar-shot grouping).
+function _setThumb(img, u){
+  if (img.dataset.fppath) img.addEventListener('load', () => noteThumbLoaded(img), {once: true});
+  img.src = u;
+}
 function hydrateEncImages(root){
   (root || document).querySelectorAll('img[data-encpath]').forEach(img => {
     const path = img.dataset.encpath; delete img.dataset.encpath;
-    photoURL({path}).then(u => { img.src = u; }).catch(() => {});
+    // Already decrypted this session: show it straight away.
+    if (_photoURLs.has(path)){ photoURL({path}).then(u => { _setThumb(img, u); }).catch(() => {}); return; }
+    img.dataset.lazypath = path;
+    if (_imgObserver) _imgObserver.observe(img);
+    else { _mediaQueue.push(img); _pumpMedia(); }
   });
 }
 function isField(){ return localStorage.getItem('fw_role') === 'field'; }
@@ -562,7 +645,7 @@ function openLogin(opts){
 }
 function closeLogin(){ document.getElementById('loginBack').classList.remove('open'); }
 function signOut(){
-  localStorage.removeItem('fw_dk'); _dataKey = null;
+  localStorage.removeItem('fw_dk'); _dataKey = null; _session = null;
   localStorage.removeItem('fw_gh_token');
   localStorage.removeItem('fw_role');
   localStorage.removeItem('fw_country');
@@ -588,6 +671,10 @@ async function doLogin(){
   if (acct.country) localStorage.setItem('fw_country', acct.country);
   else localStorage.removeItem('fw_country');
   if (acct.role === 'tryout') localStorage.removeItem('fw_gh_token');
+  // The account remembers its access code (see rememberCodeInAccount): restore
+  // it so the person is not asked for it again. A code already on this device
+  // is kept — it may be newer than the remembered one.
+  else if (acct.gh && looksLikeCode(acct.gh) && !getGhToken()) setGhToken(acct.gh);
 
   updateGearDot();
   loadFixes();
@@ -616,9 +703,22 @@ async function saveAccessCode(){
   setGhToken(code);
   let res = null;
   try { res = await ghFetch(`${API_BASE}${DATA_PATH}?ref=main`); } catch (e){ /* offline — keep it and let the upload retry */ }
-  if (res && (res.status === 401 || res.status === 403)){
+  // 401 = bad code. A 403 is usually GitHub saying "slow down" (rate limit),
+  // which used to wipe a perfectly good code; only treat it as a rejection
+  // when it is not a rate limit.
+  let rejected = res && res.status === 401;
+  if (res && res.status === 403){
+    const body = await res.clone().json().catch(() => ({}));
+    const limited = res.headers.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(body.message || '');
+    rejected = !limited;
+  }
+  if (rejected){
     localStorage.removeItem('fw_gh_token');
     return fail('GitHub rejected that code — it expired or was revoked. Ask Ariel for the current one.');
+  }
+  if (res && res.ok){
+    msg.textContent = 'Saving the code to your account…';
+    await rememberCodeInAccount(code);
   }
   el.value = '';
   closeLogin();
@@ -834,15 +934,15 @@ function daysSince(dateStr){
   const todayUTC = new Date(Date.UTC(t.getFullYear(), t.getMonth(), t.getDate()));
   return Math.max(0, Math.round((todayUTC - fixDate) / 86400000));
 }
-// Photo "Day N" counts from the START of the pothole's timeline — the earliest
-// of its report date and any of its photo dates — so the first photo is Day 0
-// and the rest count up from there. (Anchoring only to the report/fix date
-// floored any photo taken earlier than that date to Day 0, which is why photos
-// with a correct older date got stuck on Day 0.)
+// Photo "Day N" counts from the REPAIR date once a pothole is fixed, so it
+// matches the milestone reports exactly (Day 0 = the day it was repaired, and
+// every follow-up photo is "days since repair"). Before it is fixed there is no
+// repair day yet, so it counts from the start of the timeline (earliest report
+// or photo date) — which keeps early photos from getting stuck on Day 0.
 function baseDate(f){
+  if (f.fix_date) return f.fix_date;
   const cands = [];
   if (f.report_date) cands.push(f.report_date);
-  if (f.fix_date) cands.push(f.fix_date);
   if (f.logged_at) cands.push(f.logged_at.slice(0, 10));
   (f.photos || []).forEach(p => { if (p && p.date) cands.push(p.date); });
   cands.sort();  // ISO YYYY-MM-DD sorts chronologically as text
@@ -852,6 +952,13 @@ function dayNumber(fix, dateStr){
   const a = new Date(baseDate(fix) + 'T00:00:00Z');
   const b = new Date(dateStr + 'T00:00:00Z');
   return Math.max(0, Math.round((b - a) / 86400000));
+}
+// Display label for a photo's day. A photo taken before the repair reads
+// "Before" instead of a misleading "Day 0"; everything else is "Day N" since
+// the repair (or since the timeline start on a not-yet-fixed pothole).
+function dayLabel(fix, dateStr){
+  if (fix.fix_date && dateStr && dateStr < fix.fix_date) return 'Before';
+  return 'Day ' + dayNumber(fix, dateStr);
 }
 function isFixed(f){ return f.status === 'fixed'; }
 function ageDays(f){ return daysSince(isFixed(f) ? f.fix_date : f.report_date); }
@@ -887,6 +994,8 @@ async function compressImage(file, stamp, maxW=1280, quality=0.82){
     c.width = w; c.height = h;
     const ctx = c.getContext('2d');
     ctx.drawImage(img, 0, 0, w, h);
+    // Fingerprint before the stamp goes on (similar-shot grouping, sharpness).
+    compressImage.lastFp = imageFingerprint(c);
     if (stamp) await drawStamp(ctx, w, h, stamp);
     return c.toDataURL('image/jpeg', quality).split(',')[1];
   } finally { URL.revokeObjectURL(url); }
@@ -1090,9 +1199,12 @@ async function uploadPhotoItems(fix, items, progressCb){
     } else {
       progressCb && progressCb(`Uploading photo ${i+1}/${items.length}…`);
       const path = `${base}.jpg`;
-      await ghPutFile(path + '.enc', await encryptB64Image(await compressImage(it.file, stamp)), `photo: ${fix.id}`);
+      compressImage.lastFp = null;
+      const b64 = await compressImage(it.file, stamp);
+      const fpr = compressImage.lastFp;
+      await ghPutFile(path + '.enc', await encryptB64Image(b64), `photo: ${fix.id}`);
       // time is kept so a later date edit can rebuild the stamp's datetime line
-      added.push({date, path, ...(time ? {time} : {})});
+      added.push({date, path, ...(time ? {time} : {}), ...(fpr ? {fp: fpr.fp, sh: fpr.sh} : {})});
     }
   }
   return added;
@@ -1353,8 +1465,8 @@ async function stageFiles(fixId){
     row.className = 'stage-row';
     row.innerHTML = `<span class="sr-name">${item.kind === 'video' ? '🎬' : '📷'} ${esc(f0.name)}</span>
       <input type="date" value="${item.date}" onclick="event.stopPropagation()"
-        onchange="staged['${fixId}'][${i}].date=this.value;this.nextElementSibling.textContent='Day '+dayNumber(fixes.find(x=>x.id==='${fixId}'),this.value)"/>
-      <span class="sr-day">Day ${dayNumber(fix, item.date)}</span>`;
+        onchange="staged['${fixId}'][${i}].date=this.value;this.nextElementSibling.textContent=dayLabel(fixes.find(x=>x.id==='${fixId}'),this.value)"/>
+      <span class="sr-day">${dayLabel(fix, item.date)}</span>`;
     listEl.appendChild(row);
   }
 }
@@ -1464,15 +1576,15 @@ async function saveFixEdits(fixId){
   }
 }
 
-async function deletePhoto(fixId, flatIdx){
+async function deletePhoto(fixId, path){
   if (!isMaster()) return;
   const fix = fixes.find(f => f.id === fixId);
-  const flat = [];
-  photoGroups(fix).forEach(g => g.photos.forEach(p => flat.push(p)));
-  const p = flat[flatIdx];
+  // Identified by path, not position: the timeline can re-sort itself
+  // (similar shots collapsing) between drawing it and the tap.
+  const p = fix && (fix.photos || []).find(x => x.path === path);
   if (!p) return;
   const kind = p.type === 'video' ? 'video' : 'photo';
-  if (!confirm(`Delete this ${kind} (Day ${dayNumber(fix, p.date)} · ${p.date})?\n\nThis cannot be undone.`)) return;
+  if (!confirm(`Delete this ${kind} (${phaseLabelFor(fix, p, phaseOf(fix, p))} · ${p.date})?\n\nThis cannot be undone.`)) return;
   const msgEl = document.getElementById(`upMsg-${fixId}`);
   msgEl.className = 'row-msg'; msgEl.textContent = `Deleting ${kind}…`;
   try {
@@ -1742,7 +1854,9 @@ async function logFix(){
       items.push(await stageItem(f, dateVal));   // throws (caught below) if a video is over the size limit
     }
 
-    entry.photos = await uploadPhotoItems(entry, items, t => { msg.textContent = t; });
+    // Tagged as the report's own photos: they are always the story's Day 0.
+    entry.photos = (await uploadPhotoItems(entry, items, t => { msg.textContent = t; }))
+      .map(p => ({...p, src: 'report'}));
     msg.textContent = 'Saving…';
 
     const getRes = await ghFetch(`${API_BASE}${DATA_PATH}?ref=main`);
@@ -1821,13 +1935,13 @@ async function addUpdate(fixId){
       ? `fixed: ${fix.id}`
       : `photo update: ${fix.id}`);
     renderMapAndList();
-    const days = [...new Set(added.map(p => dayNumber(fix, p.date)))].sort((a,b) => a-b);
+    const labels = [...new Set(added.map(p => dayLabel(fix, p.date)))];
     const m2 = document.getElementById(`upMsg-${fixId}`);
     if (m2){
       m2.className = 'row-msg ok';
       m2.textContent = wasOpen
         ? `Marked fixed — ${added.length} after photo(s) attached. The dot is now green.`
-        : `Added ${added.length} photo(s) — Day ${days.join(', Day ')}.`;
+        : `Added ${added.length} photo(s) — ${labels.join(', ')}.`;
     }
   } catch (e) {
     // Photos that made it up are already in memory — re-render so the list
@@ -1879,10 +1993,311 @@ async function reopenFix(fixId){
 }
 
 // ---------- timeline helpers ----------
-function photoGroups(fix){
-  const groups = {};
-  (fix.photos || []).forEach(p => { (groups[p.date] = groups[p.date] || []).push(p); });
-  return Object.keys(groups).sort().map(d => ({date: d, day: dayNumber(fix, d), photos: groups[d]}));
+// ---------- timeline phases, similar-photo grouping and day spacing ----------
+// A pothole's story has fixed chapters: the photo it was logged with (Day 0),
+// shots before the install, during it, right after it, then follow-ups days
+// and weeks later. Each photo's chapter is worked out from its date and time;
+// a master can pin a photo to a different chapter (stored as p.phase). Nothing
+// here deletes anything: near-identical shots collapse behind the sharpest
+// one, and long follow-up runs are spaced out — "Show all" brings it all back.
+const PHASES = [
+  {id:'day0',   label:'Day 0'},
+  {id:'before', label:'Before install'},
+  {id:'during', label:'During install'},
+  {id:'after',  label:'After install'},
+  {id:'follow', label:'Follow-up'},
+];
+const PHASE_ORDER = Object.fromEntries(PHASES.map((p, i) => [p.id, i]));
+const SESSION_GAP_S = 15 * 60;      // a pause this long on repair day splits "sessions"
+const SIMILAR_BITS = 10;            // fingerprints this close (of 64 bits) count as the same shot
+const SIMILAR_WINDOW_S = 10 * 60;   // ...and only if taken within ten minutes of each other
+const INSTALL_DAY_CAP = 3;          // best shots kept per repair-day chapter (and Day 0)
+const BEFORE_DAYS_CAP = 4;          // pre-install days kept, spread out, first and last always in
+const FOLLOW_MILESTONES = [1, 2, 3, 5, 7, 10, 14, 21, 30, 45, 60, 90, 120, 180, 270, 365];
+
+function _secs(t){
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(t || '');
+  return m ? (+m[1]) * 3600 + (+m[2]) * 60 + (+(m[3] || 0)) : null;
+}
+function _nextMilestone(dn){
+  for (const m of FOLLOW_MILESTONES) if (m > dn) return m;
+  return dn + 180;   // past a year: about every six months
+}
+
+// The chapter each photo falls in when nobody has pinned it.
+function autoPhases(fix){
+  const photos = fix.photos || [];
+  const out = new Map();
+  const rep = fix.report_date || baseDate(fix);
+  const inst = isFixed(fix) ? fix.fix_date : null;
+
+  // Day 0: the photos the pothole was logged with. New reports tag them
+  // (src:'report'); older ones are the first 1–3 photos dated on the report
+  // day, which is how the report form always saved them.
+  if (photos.some(p => p.src === 'report')){
+    photos.forEach(p => { if (p.src === 'report') out.set(p, 'day0'); });
+  } else {
+    for (let i = 0; i < photos.length && i < 3; i++){
+      if (photos[i].date <= rep) out.set(photos[i], 'day0'); else break;
+    }
+  }
+  photos.forEach(p => { if (!out.has(p) && p.date < rep) out.set(p, 'day0'); });
+
+  // Everything after Day 0: before the repair day, on it, or after it. A
+  // pothole not marked fixed yet has no repair day, so it is all "before".
+  const repairDay = [];
+  photos.forEach(p => {
+    if (out.has(p)) return;
+    if (!inst || p.date < inst) out.set(p, 'before');
+    else if (p.date > inst) out.set(p, 'follow');
+    else repairDay.push(p);
+  });
+
+  // Repair day: split by the pauses between shots. Three or more sessions read
+  // as before / during… / after. Without capture times the upload order stands
+  // in for time and the day is treated as one session.
+  if (repairDay.length){
+    const timed = repairDay.every(p => _secs(p.time) != null);
+    const seq = timed ? [...repairDay].sort((a, b) => _secs(a.time) - _secs(b.time)) : repairDay;
+    let sessions = [[seq[0]]];
+    for (let i = 1; i < seq.length; i++){
+      if (timed && _secs(seq[i].time) - _secs(seq[i - 1].time) >= SESSION_GAP_S) sessions.push([]);
+      sessions[sessions.length - 1].push(seq[i]);
+    }
+    const set = (list, ph) => list.forEach(p => out.set(p, ph));
+    if (sessions.length >= 3){
+      set(sessions[0], 'before');
+      sessions.slice(1, -1).forEach(s => set(s, 'during'));
+      set(sessions[sessions.length - 1], 'after');
+    } else if (sessions.length === 2){
+      set(sessions[0], 'before'); set(sessions[1], 'after');
+    } else if (seq.length === 1){
+      set(seq, 'after');                      // a lone repair-day shot is the proof
+    } else if (seq.length === 2){
+      out.set(seq[0], 'before'); out.set(seq[1], 'after');
+    } else {
+      // One continuous run: the opening shots are the "before", the closing
+      // ones the "after", the rest is the work itself.
+      const k = Math.max(1, Math.round(seq.length * 0.2));
+      set(seq.slice(0, k), 'before');
+      set(seq.slice(k, seq.length - k), 'during');
+      set(seq.slice(seq.length - k), 'after');
+    }
+  }
+  return out;
+}
+function phaseOf(fix, p, auto){
+  return (p.phase && PHASE_ORDER[p.phase] != null) ? p.phase : (auto || autoPhases(fix)).get(p);
+}
+function phaseLabelFor(fix, p, phase){
+  return phase === 'follow' ? 'Day ' + dayNumber(fix, p.date) : PHASES[PHASE_ORDER[phase]].label;
+}
+
+// ---- photo fingerprints (to spot near-duplicates) and sharpness ----
+// dHash of the top 65% of the frame (the stamp and map inset sit at the
+// bottom and differ shot to shot), plus a Laplacian-variance sharpness score.
+// New uploads store them on the photo (fp, sh); older photos get them the
+// first time they are seen, cached on this device only.
+function imageFingerprint(src){
+  const sw = src.naturalWidth || src.videoWidth || src.width, shh = src.naturalHeight || src.videoHeight || src.height;
+  if (!sw || !shh) return null;
+  try {
+    const ch = Math.max(1, Math.round(shh * 0.65));
+    const c = document.createElement('canvas'); c.width = 9; c.height = 8;
+    const x = c.getContext('2d', {willReadFrequently: true});
+    x.drawImage(src, 0, 0, sw, ch, 0, 0, 9, 8);
+    const d = x.getImageData(0, 0, 9, 8).data;
+    const g = i => d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114;
+    let hex = '';
+    for (let y = 0; y < 8; y++){
+      let nib = 0;
+      for (let k = 0; k < 8; k++){
+        nib = (nib << 1) | (g(y * 9 + k) > g(y * 9 + k + 1) ? 1 : 0);
+        if (k === 3 || k === 7){ hex += nib.toString(16); nib = 0; }
+      }
+    }
+    const W = 96, H = Math.max(8, Math.round(W * ch / sw));
+    c.width = W; c.height = H;
+    x.drawImage(src, 0, 0, sw, ch, 0, 0, W, H);
+    const e = x.getImageData(0, 0, W, H).data;
+    const gr = new Float32Array(W * H);
+    for (let i = 0; i < W * H; i++) gr[i] = e[i * 4] * 0.299 + e[i * 4 + 1] * 0.587 + e[i * 4 + 2] * 0.114;
+    let s = 0, s2 = 0, n = 0;
+    for (let y = 1; y < H - 1; y++) for (let k = 1; k < W - 1; k++){
+      const i = y * W + k;
+      const v = 4 * gr[i] - gr[i - 1] - gr[i + 1] - gr[i - W] - gr[i + W];
+      s += v; s2 += v * v; n++;
+    }
+    return {fp: hex, sh: Math.round(s2 / n - (s / n) ** 2)};
+  } catch (e){ return null; }   // a tainted or broken image just isn't grouped
+}
+function hamming64(a, b){
+  let d = 0;
+  for (let i = 0; i < 16; i++){ let v = parseInt(a[i], 16) ^ parseInt(b[i], 16); while (v){ d += v & 1; v >>= 1; } }
+  return d;
+}
+let _fpCache = {};
+try { _fpCache = JSON.parse(localStorage.getItem('fw_fp') || '{}') || {}; } catch (e){ _fpCache = {}; }
+let _fpSaveT = null;
+function _saveFpCache(){
+  clearTimeout(_fpSaveT);
+  _fpSaveT = setTimeout(() => { try { localStorage.setItem('fw_fp', JSON.stringify(_fpCache)); } catch (e){} }, 1000);
+}
+function fpOf(p){ return p.fp ? {fp: p.fp, sh: p.sh || 0} : (_fpCache[p.path] || null); }
+function isSimilar(a, b){
+  if (a.type === 'video' || b.type === 'video' || a.date !== b.date) return false;
+  const fa = fpOf(a), fb = fpOf(b);
+  if (!fa || !fb || hamming64(fa.fp, fb.fp) > SIMILAR_BITS) return false;
+  const ta = _secs(a.time), tb = _secs(b.time);
+  return ta == null || tb == null || Math.abs(ta - tb) <= SIMILAR_WINDOW_S;
+}
+// A thumbnail finished loading: fingerprint it if we don't know it yet, and
+// re-sort that pothole's timeline once (debounced) if grouping changed.
+const _tlRefreshT = {};
+function noteThumbLoaded(img){
+  const path = img.dataset.fppath, fixId = img.dataset.fpfix;
+  if (!path || !fixId) return;
+  const fix = fixes.find(f => f.id === fixId);
+  const p = fix && (fix.photos || []).find(x => x.path === path);
+  if (!p || p.type === 'video' || fpOf(p)) return;
+  const r = imageFingerprint(img);
+  if (!r) return;
+  _fpCache[path] = r; _saveFpCache();
+  clearTimeout(_tlRefreshT[fixId]);
+  _tlRefreshT[fixId] = setTimeout(() => refreshTimeline(fixId), 600);
+}
+
+// ---- what the timeline shows ----
+// Returns [{p, phase, label, similar: [hidden near-duplicates]}] in story
+// order. showAll skips the grouping and spacing (every photo, still in order).
+const _tlAll = new Set();   // potholes where the user tapped "Show all"
+function timelineItems(fix, showAll){
+  const auto = autoPhases(fix);
+  const idx = new Map((fix.photos || []).map((p, i) => [p, i]));
+  const tkey = p => { const s = _secs(p.time); return s == null ? 1e6 + idx.get(p) : s; };
+  const all = (fix.photos || []).map(p => ({p, phase: phaseOf(fix, p, auto)}))
+    .sort((a, b) => (PHASE_ORDER[a.phase] - PHASE_ORDER[b.phase])
+      || a.p.date.localeCompare(b.p.date) || (tkey(a.p) - tkey(b.p)) || (idx.get(a.p) - idx.get(b.p)));
+  const label = it => phaseLabelFor(fix, it.p, it.phase);
+  if (showAll) return all.map(it => ({...it, label: label(it), similar: []}));
+
+  // 1. Collapse runs of near-identical shots to the sharpest one.
+  const items = [];
+  all.forEach(it => {
+    const last = items[items.length - 1];
+    if (last && last.phase === it.phase && isSimilar(last.tail, it.p)){
+      last.group.push(it.p); last.tail = it.p;
+    } else items.push({phase: it.phase, group: [it.p], tail: it.p});
+  });
+  const score = p => (fpOf(p) || {sh: -1}).sh;
+  items.forEach(g => {
+    g.p = g.group.reduce((best, p) => score(p) > score(best) ? p : best, g.group[g.group.length - 1]);
+    g.similar = g.group.filter(p => p !== g.p);
+  });
+
+  // 2. Thin each chapter. Videos always stay — they tell the story best.
+  const pickBest = list => list.find(g => g.p.type === 'video')
+    || list.reduce((b, g) => score(g.p) > score(b.p) ? g : b, list[list.length - 1]);
+  const spread = (list, n) => n >= list.length ? list.slice()
+    : Array.from({length: n}, (_, k) => list[n === 1 ? list.length - 1 : Math.round(k * (list.length - 1) / (n - 1))]);
+  const byDay = list => {
+    const m = new Map();
+    list.forEach(g => { if (!m.has(g.p.date)) m.set(g.p.date, []); m.get(g.p.date).push(g); });
+    return [...m.keys()].sort().map(d => ({date: d, items: m.get(d)}));
+  };
+  const keep = new Set();
+  PHASES.forEach(({id}) => {
+    const list = items.filter(g => g.phase === id);
+    if (!list.length) return;
+    list.filter(g => g.p.type === 'video').forEach(g => keep.add(g));
+    const photos = list.filter(g => g.p.type !== 'video');
+    if (!photos.length) return;
+    if (id === 'follow'){
+      // At most one per day, and the further from the repair, the sparser:
+      // about Day 1, 2, 3, 5, 7, 10, 14, 21, 30… The latest day always shows.
+      const days = byDay(photos);
+      let next = 0;
+      days.forEach((d, k) => {
+        const dn = dayNumber(fix, d.date);
+        if (dn >= next || k === days.length - 1){
+          if (!d.items.some(g => keep.has(g)) && !list.some(g => g.p.type === 'video' && g.p.date === d.date)) keep.add(pickBest(d.items));
+          next = _nextMilestone(dn);
+        }
+      });
+    } else if (id === 'before'){
+      const days = byDay(photos);
+      spread(days, Math.min(days.length, BEFORE_DAYS_CAP)).forEach(d => keep.add(pickBest(d.items)));
+    } else {
+      spread(photos, Math.min(photos.length, INSTALL_DAY_CAP)).forEach(g => keep.add(g));
+    }
+  });
+  return items.filter(g => keep.has(g)).map(g => ({p: g.p, phase: g.phase, label: phaseLabelFor(fix, g.p, g.phase), similar: g.similar}));
+}
+
+// The timeline strip for one pothole: chapter label over each shot, a
+// "+N similar" tag where shots were collapsed, and Show all / Show best.
+function timelineHtml(f){
+  const total = (f.photos || []).length;
+  if (!total) return `<div class="no-photos">No photos yet${isViewer() ? '.' : ' — add the first ones below.'}</div>`;
+  const showAll = _tlAll.has(f.id);
+  const list = timelineItems(f, showAll);
+  const hidden = total - list.length;
+  const bar = (showAll || hidden > 0)
+    ? `<div class="tl-bar">${showAll
+        ? `Showing all ${total}. <button class="linkbtn" onclick="event.stopPropagation();toggleShowAll('${f.id}')">Show best</button>`
+        : `Showing the best ${list.length} of ${total}. <button class="linkbtn" onclick="event.stopPropagation();toggleShowAll('${f.id}')">Show all</button>`}</div>`
+    : '';
+  const phaseSel = it => !isMaster() ? '' : `<select class="ph-phase${it.p.phase ? ' pinned' : ''}" data-fix="${f.id}" data-path="${esc(it.p.path || '')}" title="Which part of the story this is" onclick="event.stopPropagation()" onchange="photoPhaseChanged(this)">
+      <option value="">Auto (${phaseLabelFor(f, it.p, autoPhases(f).get(it.p))})</option>
+      ${PHASES.map(ph => `<option value="${ph.id}"${it.p.phase === ph.id ? ' selected' : ''}>${ph.label}</option>`).join('')}
+    </select>`;
+  return `${bar}<div class="carousel">
+      <button class="car-btn" onclick="event.stopPropagation();carScroll('${f.id}',-1)">‹</button>
+      <div class="car-track" id="car-${f.id}">
+        ${list.map(it => {
+          const path = esc(it.p.path || '');
+          const open = `event.stopPropagation();openLightbox('${f.id}','${path}')`;
+          const fpAttrs = it.p.type === 'video' ? '' : ` data-fpfix="${f.id}" data-fppath="${path}"`;
+          return `
+          <div class="car-item">
+            <div class="car-day ph-${it.phase}">${esc(it.label)}</div>
+            ${isMaster() ? `<button class="ph-del" title="Delete this ${it.p.type === 'video' ? 'video' : 'photo'}" onclick="event.stopPropagation();deletePhoto('${f.id}','${path}')">✕</button>` : ''}
+            <div class="car-media" onclick="${open}"><img loading="lazy" data-encpath="${esc(thumbPath(it.p) || '')}"${fpAttrs} alt="${esc(it.label)}"/>${it.p.type === 'video' ? '<span class="vid-badge">▶</span>' : ''}${it.similar.length ? `<span class="sim-badge">+${it.similar.length} similar</span>` : ''}</div>
+            <input type="date" class="ph-date" value="${it.p.date}" data-fix="${f.id}" data-path="${path}" ${isMaster() ? '' : 'disabled'} onclick="event.stopPropagation()" onchange="photoDateChanged(this)"/>
+            ${phaseSel(it)}
+          </div>`; }).join('')}
+      </div>
+      <button class="car-btn" onclick="event.stopPropagation();carScroll('${f.id}',1)">›</button>
+    </div>`;
+}
+function refreshTimeline(fixId){
+  const el = document.getElementById(`tl-${fixId}`);
+  const f = fixes.find(x => x.id === fixId);
+  if (!el || !f) return;
+  const html = timelineHtml(f);
+  if (el.dataset.html === html) return;      // nothing moved
+  const track = document.getElementById(`car-${fixId}`);
+  const left = track ? track.scrollLeft : 0;
+  el.innerHTML = html; el.dataset.html = html;
+  hydrateEncImages(el);
+  const t2 = document.getElementById(`car-${fixId}`);
+  if (t2){ t2.style.scrollBehavior = 'auto'; t2.scrollLeft = left; t2.style.scrollBehavior = ''; }
+}
+function toggleShowAll(fixId){
+  if (_tlAll.has(fixId)) _tlAll.delete(fixId); else _tlAll.add(fixId);
+  refreshTimeline(fixId);
+}
+// Master pins a photo to a chapter (or back to Auto). Saved with the
+// "Save changes" button, together with any date edits.
+function photoPhaseChanged(el){
+  if (!isMaster()) return;
+  const fix = fixes.find(f => f.id === el.dataset.fix);
+  const p = fix && fix.photos.find(x => x.path === el.dataset.path);
+  if (!p) return;
+  if (el.value) p.phase = el.value; else delete p.phase;
+  const saveBtn = document.getElementById(`saveDates-${fix.id}`);
+  if (saveBtn) saveBtn.style.display = 'inline-block';
+  refreshTimeline(fix.id);
 }
 
 // ---------- per-photo date editing on already-uploaded photos ----------
@@ -1904,7 +2319,7 @@ async function saveDates(fixId){
   const fix = fixes.find(f => f.id === fixId);
   const msgEl = document.getElementById(`upMsg-${fixId}`);
   if (!getGhToken()){ msgEl.className='row-msg err'; msgEl.innerHTML = NO_CODE_HTML; return; }
-  msgEl.className = 'row-msg'; msgEl.textContent = 'Saving date changes…';
+  msgEl.className = 'row-msg'; msgEl.textContent = 'Saving changes…';
   try {
     const changed = (fix.photos || []).filter(p => p._oldDate && p._oldDate !== p.date);
     for (let i = 0; i < changed.length; i++){
@@ -1917,7 +2332,7 @@ async function saveDates(fixId){
     await commitFixes(`re-date photos: ${fix.id}`);
     renderMapAndList();
     const m2 = document.getElementById(`upMsg-${fixId}`);
-    if (m2){ m2.className = 'row-msg ok'; m2.textContent = changed.length ? 'Dates saved — photo stamps updated to match.' : 'Dates saved.'; }
+    if (m2){ m2.className = 'row-msg ok'; m2.textContent = changed.length ? 'Saved — photo stamps updated to match the new dates.' : 'Saved.'; }
   } catch (e) {
     msgEl.className = 'row-msg err'; msgEl.textContent = e.message || 'Could not save.';
   }
@@ -1963,10 +2378,11 @@ function filteredFixes(){
 // ---------- photo viewer: lightbox with prev/next + timelapse autoplay ----------
 let showTimer = null, lbFrames = [], lbIdx = 0, lbFix = null;
 
+// The viewer, timelapse and export always get EVERY photo and video, in story
+// order (Day 0, before, during, after, follow-ups). Only the strip is curated.
 function fixFrames(fix){
-  const frames = [];
-  photoGroups(fix).forEach(g => g.photos.forEach(p => frames.push({p, day: g.day, date: g.date})));
-  return frames;
+  return timelineItems(fix, true)
+    .map(it => ({p: it.p, day: dayNumber(fix, it.p.date), dayLabel: it.label, date: it.p.date}));
 }
 function showFrame(posterOnly){
   const f = lbFrames[lbIdx];
@@ -1981,7 +2397,7 @@ function showFrame(posterOnly){
     vid.style.display = 'none'; img.style.display = '';
     photoURL(f.p).then(u => { img.src = u; });   // poster for a video, the image itself for a photo
   }
-  document.getElementById('showDay').textContent = `Day ${f.day}`;
+  document.getElementById('showDay').textContent = f.dayLabel || `Day ${f.day}`;
   document.getElementById('showSub').textContent = `${fixTag(lbFix)} · ${lbFix.label || 'Pothole'}${f.p.type === 'video' ? ' · 🎬' : ''} · ${f.date} · ${lbIdx + 1}/${lbFrames.length}`;
 }
 function openLightbox(fixId, idx){
@@ -1989,7 +2405,9 @@ function openLightbox(fixId, idx){
   lbFrames = fixFrames(lbFix);
   if (!lbFrames.length) return;
   clearTimeout(showTimer); showTimer = null;
-  lbIdx = Math.min(idx || 0, lbFrames.length - 1);
+  // idx is a position, or a photo path from the timeline strip.
+  const at = typeof idx === 'string' ? lbFrames.findIndex(fr => fr.p.path === idx) : (idx || 0);
+  lbIdx = Math.max(0, Math.min(at, lbFrames.length - 1));
   document.getElementById('showOverlay').classList.add('on');
   showFrame();
 }
@@ -2021,12 +2439,75 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'Escape') stopShow();
 });
 
+// ---------- WebM duration stamp ----------
+// MediaRecorder writes WebM live, with no Duration in the header, so players run
+// out of frames and freeze on the last one (and can't scrub). We know the exact
+// length, so stamp it into Segment > Info > Duration. Every result is verified
+// by loading it in a throwaway <video>; if the stamp didn't take (or the browser
+// then can't read the file) we return the original blob, so an export is never
+// made worse. Only touches live (unknown-size) WebM Segments, which is what
+// MediaRecorder produces.
+function _ebmlId(b, p){ let f=b[p], m=0x80, len=1; while(len<=4 && !(f&m)){m>>=1;len++;} let id=0; for(let k=0;k<len;k++) id=id*256+b[p+k]; return {id, len}; }
+function _ebmlSize(b, p){ let f=b[p], m=0x80, len=1; while(len<=8 && !(f&m)){m>>=1;len++;} let val=f&(m-1), unknown=val===(m-1); for(let k=1;k<len;k++){ val=val*256+b[p+k]; if(b[p+k]!==0xff) unknown=false; } return {val, len, unknown}; }
+function _ebmlFind(b, start, end, wantId){
+  let p = start;
+  while (p < end){
+    const idr = _ebmlId(b, p); const sp = p + idr.len; if (sp >= end) break;
+    const sz = _ebmlSize(b, sp); const dataStart = sp + sz.len;
+    if (idr.id === wantId) return {idStart:p, sizeStart:sp, sizeLen:sz.len, size:sz.val, dataStart, unknown:sz.unknown};
+    const dataEnd = sz.unknown ? end : dataStart + sz.val;
+    if (dataEnd <= p) break;
+    p = dataEnd;
+  }
+  return null;
+}
+function _injectWebmDuration(b, durationMs){
+  if (!(b[0]===0x1A && b[1]===0x45 && b[2]===0xDF && b[3]===0xA3)) return null;
+  const seg = _ebmlFind(b, 0, b.length, 0x18538067);           // Segment
+  if (!seg || !seg.unknown) return null;                        // only grow live (unknown-size) segments
+  const info = _ebmlFind(b, seg.dataStart, b.length, 0x1549A966); // Info
+  if (!info || info.unknown) return null;
+  const infoEnd = info.dataStart + info.size;
+  let scale = 1000000;
+  const ts = _ebmlFind(b, info.dataStart, infoEnd, 0x2AD7B1);  // TimecodeScale
+  if (ts){ let v=0; for(let k=0;k<ts.size;k++) v=v*256+b[ts.dataStart+k]; if(v>0) scale=v; }
+  const durVal = (durationMs * 1e6) / scale;
+  const existing = _ebmlFind(b, info.dataStart, infoEnd, 0x4489); // Duration
+  if (existing && existing.size === 8){
+    const out = b.slice(); new DataView(out.buffer).setFloat64(existing.dataStart, durVal, false); return out;
+  }
+  const el = new Uint8Array(11); el[0]=0x44; el[1]=0x89; el[2]=0x88; new DataView(el.buffer).setFloat64(3, durVal, false);
+  const sizeV = new Uint8Array(8); sizeV[0]=0x01; let s=info.size+el.length;
+  for(let k=7;k>=1;k--){ sizeV[k]=s&0xff; s=Math.floor(s/256); }
+  const head = b.slice(0, info.sizeStart), rest = b.slice(info.dataStart);
+  const out = new Uint8Array(head.length + sizeV.length + el.length + rest.length);
+  let o=0; out.set(head,o); o+=head.length; out.set(sizeV,o); o+=sizeV.length; out.set(el,o); o+=el.length; out.set(rest,o);
+  return out;
+}
+function _blobHasDuration(blob){
+  return new Promise(res => {
+    const v = document.createElement('video'); v.preload='metadata'; v.muted=true;
+    const url = URL.createObjectURL(blob); let done=false;
+    const fin = ok => { if(done) return; done=true; try{URL.revokeObjectURL(url);}catch(e){} res(ok); };
+    v.onloadedmetadata = () => fin(isFinite(v.duration) && v.duration > 0);
+    v.onerror = () => fin(false);
+    setTimeout(() => fin(false), 4000);
+    v.src = url;
+  });
+}
+async function fixWebmDuration(blob, durationMs){
+  try {
+    const out = _injectWebmDuration(new Uint8Array(await blob.arrayBuffer()), durationMs);
+    if (!out) return blob;
+    const fixed = new Blob([out], {type:'video/webm'});
+    return (await _blobHasDuration(fixed)) ? fixed : blob;
+  } catch (e){ return blob; }
+}
+
 // ---------- video export (client-side MP4/WebM) ----------
 async function exportVideo(fixId, btn){
   const fix = fixes.find(f => f.id === fixId);
-  const groups = photoGroups(fix);
-  const frames = [];
-  groups.forEach(g => g.photos.forEach(p => frames.push({p, day: g.day, date: g.date})));
+  const frames = fixFrames(fix);
   if (!frames.length) return;
 
   btn.disabled = true; const orig = btn.textContent;
@@ -2229,7 +2710,7 @@ async function exportVideo(fixId, btn){
       g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,.8)');
       g2.fillStyle = g; g2.fillRect(0, H - 210, W, 210);
       g2.fillStyle = '#fff'; g2.font = '800 62px -apple-system, Helvetica';
-      g2.fillText(`Day ${f.day}`, 44, H - 76);
+      g2.fillText(f.dayLabel || `Day ${f.day}`, 44, H - 76);
       g2.fillStyle = '#7ddfa6'; g2.font = '600 26px -apple-system, Helvetica';
       g2.fillText(fmtDate(f.date), 46, H - 34);
       g2.fillStyle = 'rgba(255,255,255,.55)'; g2.font = '400 20px -apple-system, Helvetica';
@@ -2307,7 +2788,7 @@ async function exportVideo(fixId, btn){
     if (seeks.length) await Promise.all(seeks);
 
     btn.textContent = 'Rendering…';
-    rec.start();
+    rec.start(1000);   // timeslice: flush data every second so a flaky final stop still has the footage
     if (audioSrc) audioSrc.start();
 
     // Timer-driven timeline with crossfades between segments. Timers, not rAF:
@@ -2350,12 +2831,18 @@ async function exportVideo(fixId, btn){
     });
 
     rec.stop();
-    await done;
+    // Some browsers (notably iOS Safari) don't reliably fire onstop, which left
+    // the render stuck at 99% forever. We record with a timeslice (above), so the
+    // footage is already captured — proceed after a short grace period if onstop
+    // never comes, so the export always finishes.
+    await Promise.race([done, new Promise(r => setTimeout(r, 4000))]);
     if (vidHolder){ vidHolder.remove(); vidHolder = null; }
     if (audioSrc){ try { audioSrc.stop(); } catch (e) {} }
     if (audioCtx){ try { audioCtx.close(); } catch (e) {} }
 
-    const blob = new Blob(chunks, {type: mime.split(';')[0]});
+    let blob = new Blob(chunks, {type: mime.split(';')[0]});
+    // Stamp the real length so the file doesn't freeze on the last frame.
+    if (mime.includes('webm')) blob = await fixWebmDuration(blob, Math.round(totalMs));
     const safe = (fix.label || fix.id).replace(/[^a-z0-9]+/gi, '_');
     const fname = `LogPothole_${safe}.${mime.includes('mp4') ? 'mp4' : 'webm'}`;
     const resetBtn = (label) => {
@@ -2496,32 +2983,13 @@ function renderMapAndList(){
     listMarkers.push(marker);
     bounds.push([f.lat, f.lng]);
 
-    const groups = photoGroups(f);
     const nPhotos = (f.photos || []).length;
     const isOpen = openFixId === f.id;
 
     const row = document.createElement('div');
     row.className = 'fix-row' + (isOpen ? ' open' : '');
 
-    const flat = [];
-    groups.forEach(g => g.photos.forEach(p => flat.push({p, day: g.day})));
-    const timeline = flat.length
-      ? `<div class="carousel">
-          <button class="car-btn" onclick="event.stopPropagation();carScroll('${f.id}',-1)">‹</button>
-          <div class="car-track" id="car-${f.id}">
-            ${flat.map((it, idx) => `
-              <div class="car-item">
-                <div class="car-day">Day ${it.day}</div>
-                ${isMaster() ? `<button class="ph-del" title="Delete this ${it.p.type === 'video' ? 'video' : 'photo'}" onclick="event.stopPropagation();deletePhoto('${f.id}',${idx})">✕</button>` : ''}
-                ${it.p.type === 'video'
-                  ? `<div class="car-media" onclick="event.stopPropagation();openLightbox('${f.id}',${idx})"><img loading="lazy" data-encpath="${esc(it.p.poster || it.p.path)}" alt="Day ${it.day}"/><span class="vid-badge">▶</span></div>`
-                  : `<img loading="lazy" data-encpath="${esc(it.p.path || '')}" alt="Day ${it.day}" onclick="event.stopPropagation();openLightbox('${f.id}',${idx})"/>`}
-                <input type="date" class="ph-date" value="${it.p.date}" data-fix="${f.id}" data-path="${esc(it.p.path || '')}" ${isMaster() ? '' : 'disabled'} onclick="event.stopPropagation()" onchange="photoDateChanged(this)"/>
-              </div>`).join('')}
-          </div>
-          <button class="car-btn" onclick="event.stopPropagation();carScroll('${f.id}',1)">›</button>
-        </div>`
-      : `<div class="no-photos">No photos yet${isViewer() ? '.' : ' — add the first ones below.'}</div>`;
+    const timeline = `<div id="tl-${f.id}">${timelineHtml(f)}</div>`;
 
     const place = [f.city, f.country].filter(Boolean).join(', ');
 
@@ -2535,7 +3003,7 @@ function renderMapAndList(){
       : `<input type="file" id="upFiles-${f.id}" accept="image/*,video/*" multiple onclick="event.stopPropagation()" onchange="stageFiles('${f.id}')"/>
           <button class="btn small" onclick="event.stopPropagation();addUpdate('${f.id}')">${(fixed || !isMaster()) ? 'Add photos' : 'Upload "after" photo — marks fixed'}</button>
           ${isNativeApp() ? `<button class="btn small secondary" onclick="event.stopPropagation();addNativeVideo('${f.id}')">🎬 Add video</button>` : ''}
-          ${!isMaster() ? '' : `<button class="btn small" id="saveDates-${f.id}" style="display:none;background:var(--orange);" onclick="event.stopPropagation();saveDates('${f.id}')">Save date changes</button>`}`;
+          ${!isMaster() ? '' : `<button class="btn small" id="saveDates-${f.id}" style="display:none;background:var(--orange);" onclick="event.stopPropagation();saveDates('${f.id}')">Save changes</button>`}`;
 
     const detailInner = (isMaster() && editFixId === f.id)
       ? `

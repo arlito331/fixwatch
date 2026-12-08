@@ -44,8 +44,12 @@ def main():
     entries = []
     for a in accounts:
         kek = hashlib.pbkdf2_hmac('sha256', a['pass'].encode(), salt, ITER)
-        payload = json.dumps({'user': a['user'], 'role': a['role'],
-                              'country': a.get('country'), 'k': b64(mk)}).encode()
+        acct = {'user': a['user'], 'role': a['role'],
+                'country': a.get('country'), 'k': b64(mk)}
+        # Optional: the GitHub access code this account should get on sign-in.
+        # The app also adds it by itself the first time someone pastes a code.
+        if a.get('gh'): acct['gh'] = a['gh']
+        payload = json.dumps(acct).encode()
         iv = secrets.token_bytes(12)
         entries.append({'iv': b64(iv), 'ct': b64(AESGCM(kek).encrypt(iv, payload, None))})
     keys = {'v': 1, 'kdf': {'name': 'PBKDF2-SHA256', 'iter': ITER, 'salt': b64(salt)},
