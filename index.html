@@ -1973,7 +1973,10 @@ async function addUpdate(fixId){
     // verification for now, the upload itself is the proof.
     if (wasOpen){
       fix.status = 'fixed';
-      fix.fix_date = added.map(p => p.date).sort()[added.length - 1];
+      // Day 0 is the repair/log day, not the newest follow-up photo. Anchor on
+      // the report date (the day it was logged) so later photos count up as
+      // Day 1, Day 2…; fall back to the earliest added photo if there is none.
+      fix.fix_date = fix.report_date || added.map(p => p.date).sort()[0];
     }
     touch(fix);
     msgEl.textContent = 'Saving…';
@@ -2358,6 +2361,7 @@ function photoDateChanged(el){
   el.classList.add('dirty');
   const saveBtn = document.getElementById(`saveDates-${fix.id}`);
   if (saveBtn) saveBtn.style.display = 'inline-block';
+  refreshTimeline(fix.id); // recompute the Day badge from the new date right away
 }
 
 async function saveDates(fixId){
