@@ -207,6 +207,10 @@ a{color:inherit;}
 #showImg{max-width:92vw;max-height:74vh;border-radius:10px;border:1px solid #333;}
 #showDay{font-size:26px;font-weight:800;color:var(--accent);margin-top:18px;}
 #showSub{font-size:12px;color:var(--muted);margin-top:4px;}
+#showClip{display:none;margin-top:14px;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center;max-width:92vw;}
+#showClip button{background:var(--accent);border:none;color:#000;font-weight:700;font-size:13px;padding:9px 14px;border-radius:8px;cursor:pointer;}
+#showClip #clipClearBtn{background:none;border:1px solid #444;color:#bbb;font-weight:600;}
+#showClip #clipInfo{font-size:12px;color:var(--muted);}
 #showClose{position:absolute;top:18px;right:22px;background:none;border:none;color:#888;font-size:26px;cursor:pointer;}
 #showClose:hover{color:#fff;}
 .show-nav{position:absolute;top:50%;transform:translateY(-50%);background:rgba(26,26,27,.85);border:1px solid #333;color:#bbb;width:46px;height:64px;border-radius:10px;font-size:26px;cursor:pointer;}
@@ -363,6 +367,11 @@ a{color:inherit;}
   <video id="showVid" controls muted playsinline webkit-playsinline preload="metadata" style="display:none;"></video>
   <div id="showDay"></div>
   <div id="showSub"></div>
+  <div id="showClip">
+    <button id="clipSetBtn" onclick="setClipStart()">◉ Start teaser here</button>
+    <span id="clipInfo"></span>
+    <button id="clipClearBtn" onclick="clearClipStart()" style="display:none;">Clear</button>
+  </div>
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -2449,6 +2458,67 @@ function showFrame(posterOnly){
   }
   document.getElementById('showDay').textContent = f.dayLabel || `Day ${f.day}`;
   document.getElementById('showSub').textContent = `${fixTag(lbFix)} · ${lbFix.label || 'Pothole'}${f.p.type === 'video' ? ' · 🎬' : ''} · ${f.date} · ${lbIdx + 1}/${lbFrames.length}`;
+  updateClipBar();
+}
+// ----- Teaser clip aim -----
+// A phone clip is often several seconds long but the teaser only has room for a
+// few. By default it plays the MIDDLE of the clip; that misses the key moment
+// (e.g. a car dropping into the pothole). Here the user scrubs the video to that
+// moment and pins it as the clip's start, stored on the photo as clipStart (sec).
+function clockMMSS(sec){ sec = Math.max(0, Math.round(sec)); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
+function updateClipBar(){
+  const bar = document.getElementById('showClip');
+  if (!bar) return;
+  const f = lbFrames[lbIdx];
+  if (!f || f.p.type !== 'video' || !isMaster()){ bar.style.display = 'none'; return; }
+  bar.style.display = 'flex';
+  const info = document.getElementById('clipInfo'), clear = document.getElementById('clipClearBtn');
+  if (typeof f.p.clipStart === 'number'){
+    info.textContent = `Teaser starts at ${clockMMSS(f.p.clipStart)}`;
+    clear.style.display = '';
+  } else {
+    info.textContent = 'Auto (plays the middle)';
+    clear.style.display = 'none';
+  }
+}
+async function setClipStart(){
+  const f = lbFrames[lbIdx];
+  if (!f || f.p.type !== 'video' || !isMaster()) return;
+  const info = document.getElementById('clipInfo');
+  if (!getGhToken()){ info.innerHTML = NO_CODE_HTML; return; }
+  const vid = document.getElementById('showVid');
+  const t = Math.max(0, Math.round((vid.currentTime || 0) * 10) / 10);
+  const prev = f.p.clipStart;
+  f.p.clipStart = t;
+  touch(lbFix);
+  info.textContent = 'Saving…';
+  try {
+    await commitFixes(`set teaser start ${clockMMSS(t)} on ${f.p.path}`);
+    updateClipBar();
+    info.textContent = `Saved — teaser starts at ${clockMMSS(t)} ✓`;
+    renderMapAndList();
+  } catch (e){
+    if (prev === undefined) delete f.p.clipStart; else f.p.clipStart = prev;
+    info.textContent = e.message || 'Could not save.';
+  }
+}
+async function clearClipStart(){
+  const f = lbFrames[lbIdx];
+  if (!f || typeof f.p.clipStart !== 'number' || !isMaster()) return;
+  const info = document.getElementById('clipInfo');
+  if (!getGhToken()){ info.innerHTML = NO_CODE_HTML; return; }
+  const prev = f.p.clipStart;
+  delete f.p.clipStart;
+  touch(lbFix);
+  info.textContent = 'Saving…';
+  try {
+    await commitFixes(`clear teaser start on ${f.p.path}`);
+    updateClipBar();
+    renderMapAndList();
+  } catch (e){
+    f.p.clipStart = prev;
+    info.textContent = e.message || 'Could not save.';
+  }
 }
 function openLightbox(fixId, idx){
   lbFix = fixes.find(f => f.id === fixId);
@@ -2815,9 +2885,15 @@ async function exportVideo(fixId, btn){
         const v = vids[i];
         const durMs = (isFinite(v.duration) && v.duration > 0) ? Math.round(v.duration * 1000) : CLIP_MS;
         const clipMs = Math.min(CLIP_MS, durMs);
-        // Play the MIDDLE of the clip: the start of a phone video is usually the
-        // weakest bit (raising/aiming the phone), so center the window.
-        const startSec = durMs > clipMs ? (durMs - clipMs) / 2000 : 0;
+        // If the user aimed this clip (pinned a teaser start on the photo), begin
+        // there — clamped so the window still fits inside the video. Otherwise play
+        // the MIDDLE: the start of a phone video is usually the weakest bit
+        // (raising/aiming the phone), so center the window.
+        const pinned = frames[i].p.clipStart;
+        const maxStart = Math.max(0, (durMs - clipMs) / 1000);
+        const startSec = (typeof pinned === 'number')
+          ? Math.min(Math.max(0, pinned), maxStart)
+          : (durMs > clipMs ? (durMs - clipMs) / 2000 : 0);
         seeks.push(seekTo(v, startSec));
         segments.push({
           draw: () => mediaFrame(i, v),
